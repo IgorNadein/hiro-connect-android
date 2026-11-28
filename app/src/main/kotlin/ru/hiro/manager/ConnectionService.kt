@@ -19,15 +19,15 @@ class ConnectionService : ConnectionService() {
 
         private const val TAG = "BaresipConnection"
         val connections = ConcurrentHashMap<Long, BaresipConnection>()
-        var pendingOutgoingConnection: BaresipConnection? = null
-        var lastDisconnectTime = 0L
+        @Volatile var pendingOutgoingConnection: BaresipConnection? = null
 
-        fun promoteOutgoingConnection(callp: Long) {
-            pendingOutgoingConnection?.let {
-                it.callp = callp
-                connections[callp] = it
-                pendingOutgoingConnection = null
-            }
+        fun promoteOutgoingConnection(callp: Long, expected: BaresipConnection? = null): Boolean {
+            val pending = pendingOutgoingConnection ?: return false
+            if ((expected != null && pending !== expected) || pending.isDisconnecting) return false
+            pending.callp = callp
+            connections[callp] = pending
+            pendingOutgoingConnection = null
+            return true
         }
 
         fun onCallClosed(callp: Long) {
@@ -154,7 +154,7 @@ class ConnectionService : ConnectionService() {
         if (!pstnCall) {
             connection.audioModeIsVoip = true
             val sipUri = if (destination.startsWith("sip:")) destination else "sip:$destination"
-            BaresipService.instance?.runCall(uap, sipUri, conferenceCall, onHoldCallp)
+            BaresipService.instance?.runCall(uap, sipUri, conferenceCall, onHoldCallp, connection)
         }
 
         connection.setDialing()
@@ -172,8 +172,11 @@ class ConnectionService : ConnectionService() {
 
     inner class BaresipConnection(val uap: Long, var callp: Long) : Connection() {
 
-        var isDisconnecting = false
+        private val terminationGuard = CallTerminationGuard()
+        val isDisconnecting: Boolean get() = terminationGuard.isRequested
         private var isDestroyed = false
+
+        private fun beginDisconnect(): Boolean = terminationGuard.request()
 
         fun safeDestroy() {
             if (!isDestroyed) {
@@ -198,44 +201,56 @@ class ConnectionService : ConnectionService() {
         }
 
         override fun onReject() {
-            Log.d(TAG, "Telecom Connection onReject $callp")
-            Api.ua_hangup(uap, callp, 486, "Rejected")
-            setDisconnected(DisconnectCause(DisconnectCause.REJECTED))
-            connections.remove(callp)
-            destroy()
+            if (!beginDisconnect()) return
+            synchronized(this) {
+                Log.d(TAG, "Telecom Connection onReject $callp")
+                if (callp != 0L) {
+                    Api.ua_hangup(uap, callp, 486, "Busy Here")
+                    connections.remove(callp, this)
+                } else if (pendingOutgoingConnection === this) {
+                    pendingOutgoingConnection = null
+                }
+                setDisconnected(DisconnectCause(DisconnectCause.REJECTED))
+                safeDestroy()
+            }
         }
 
         override fun onDisconnect() {
-            val now = System.currentTimeMillis()
-            if (now - lastDisconnectTime < 500) return
-            lastDisconnectTime = now
-
-            Log.d(TAG, "Telecom Connection onDisconnect $callp")
-
-            if (callp == 0L) {
-                pendingOutgoingConnection = null
-                setDisconnected(DisconnectCause(DisconnectCause.CANCELED))
-                destroy()
-                return
+            if (!beginDisconnect()) return
+            synchronized(this) {
+                Log.d(TAG, "Telecom Connection onDisconnect $callp")
+                if (callp == 0L) {
+                    // A pending outgoing call may be created asynchronously,
+                    // after Telecom has already delivered the cancel action.
+                    // Invalidating this exact connection prevents that call.
+                    if (pendingOutgoingConnection === this)
+                        pendingOutgoingConnection = null
+                    setDisconnected(DisconnectCause(DisconnectCause.CANCELED))
+                } else {
+                    val wasDialing = state == STATE_DIALING || state == STATE_INITIALIZING
+                    Api.ua_hangup(uap, callp, 0, "")
+                    setDisconnected(DisconnectCause(
+                        if (wasDialing) DisconnectCause.CANCELED else DisconnectCause.LOCAL
+                    ))
+                    connections.remove(callp, this)
+                }
+                safeDestroy()
             }
-
-            Api.ua_hangup(uap, callp, 0, "")
-
-            setDisconnected(DisconnectCause(DisconnectCause.LOCAL))
-            connections.remove(callp)
-            destroy()
         }
 
         override fun onAbort() {
-            Log.d(TAG, "Telecom Connection onAbort $callp")
-            if (callp != 0L) {
-                Api.ua_hangup(uap, callp, 0, "")
-                connections.remove(callp)
+            if (!beginDisconnect()) return
+            synchronized(this) {
+                Log.d(TAG, "Telecom Connection onAbort $callp")
+                if (callp != 0L) {
+                    Api.ua_hangup(uap, callp, 0, "")
+                    connections.remove(callp, this)
+                } else if (pendingOutgoingConnection === this) {
+                    pendingOutgoingConnection = null
+                }
+                setDisconnected(DisconnectCause(DisconnectCause.CANCELED))
+                safeDestroy()
             }
-            else
-                pendingOutgoingConnection = null
-            setDisconnected(DisconnectCause(DisconnectCause.CANCELED))
-            destroy()
         }
 
         @Deprecated("Deprecated in Java")

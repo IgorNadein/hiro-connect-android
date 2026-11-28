@@ -1906,7 +1906,13 @@ class BaresipService: Service() {
 
     private var audioModeChangedListener: AudioManager.OnModeChangedListener? = null
 
-    fun runCall(uap: Long, uriText: String, conferenceCall: Boolean, onHoldCallp: Long) {
+    fun runCall(
+        uap: Long,
+        uriText: String,
+        conferenceCall: Boolean,
+        onHoldCallp: Long,
+        outgoingConnection: ConnectionService.BaresipConnection? = null
+    ) {
 
         val uri = Utils.uriUnescape(uriText)
 
@@ -1927,12 +1933,21 @@ class BaresipService: Service() {
         val executeCall = {
             val handler = Handler(Looper.getMainLooper())
             handler.postDelayed({
-                val ua = UserAgent.ofUap(uap)
-                if (ua != null) {
+                val allocateAndDial = dial@{
+                    val ua = UserAgent.ofUap(uap) ?: return@dial
                     if (conferenceCall && ua.calls().isEmpty()) Api.module_load("mixminus")
                     val callp = ua.callAlloc(0L, Api.VIDMODE_OFF)
                     if (callp != 0L) {
-                        ConnectionService.promoteOutgoingConnection(callp)
+                        // A canceled Telecom request must never be promoted or
+                        // dispatched as a fresh SIP INVITE after its cancellation.
+                        if (outgoingConnection != null &&
+                            !ConnectionService.promoteOutgoingConnection(callp, outgoingConnection)) {
+                            Log.d(TAG, "Discarding allocated call $callp: outgoing request already canceled")
+                            Api.call_destroy(callp)
+                            return@dial
+                        }
+                        if (outgoingConnection == null)
+                            ConnectionService.promoteOutgoingConnection(callp)
                         val onHoldCall = Call.ofCallp(onHoldCallp)
                         val call = Call(callp, ua, uri, "out", "outgoing")
                         call.onHoldCall = onHoldCall
@@ -1950,13 +1965,36 @@ class BaresipService: Service() {
                             call.destroy()
                             updateStatusNotification()
                         }
-                    }
-                    else
-                        ConnectionService.pendingOutgoingConnection?.let {
-                            it.setDisconnected(DisconnectCause(DisconnectCause.ERROR))
-                            it.destroy()
+                    } else if (outgoingConnection != null) {
+                        if (ConnectionService.pendingOutgoingConnection === outgoingConnection) {
+                            outgoingConnection.setDisconnected(DisconnectCause(DisconnectCause.ERROR))
+                            outgoingConnection.safeDestroy()
                             ConnectionService.pendingOutgoingConnection = null
                         }
+                    } else
+                        ConnectionService.pendingOutgoingConnection?.let {
+                            it.setDisconnected(DisconnectCause(DisconnectCause.ERROR))
+                            it.safeDestroy()
+                            ConnectionService.pendingOutgoingConnection = null
+                        }
+                }
+
+                if (outgoingConnection != null) {
+                    // Telecom may invoke onDisconnect from another thread while
+                    // runCall is waiting for audio mode or its delayed callback.
+                    // Synchronize allocation/promotion with that same connection's
+                    // disconnect path, so cancellation always wins or terminates
+                    // the just-created SIP call.
+                    synchronized(outgoingConnection) {
+                        if (outgoingConnection.isDisconnecting ||
+                            ConnectionService.pendingOutgoingConnection !== outgoingConnection) {
+                            Log.d(TAG, "Skipping canceled pending outgoing call to $uri")
+                        } else {
+                            allocateAndDial()
+                        }
+                    }
+                } else {
+                    allocateAndDial()
                 }
             }, audioDelay)
         }

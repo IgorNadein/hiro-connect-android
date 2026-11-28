@@ -151,9 +151,12 @@ open class Call(val callp: Long, val ua: UserAgent, val peerUri: String, val dir
 
     open fun hangup(code: Int, reason: String) {
         val connection = ConnectionService.connections[callp]
-        if (connection != null)
-            connection.onDisconnect()
-        else
+        if (connection != null) {
+            if (dir == "in" && code == 486 && startTime == null)
+                connection.onReject()
+            else
+                connection.onDisconnect()
+        } else
             Api.ua_hangup(ua.uap, callp, code, reason)
     }
 
