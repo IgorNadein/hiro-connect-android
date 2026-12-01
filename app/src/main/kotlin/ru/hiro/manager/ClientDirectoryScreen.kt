@@ -89,6 +89,9 @@ internal fun ClientDirectoryScreen(nav: NavController,auth: HiroAuthViewModel,us
         catch(e:HiroServerException){if(e.code !in setOf("not_found","contacts_unavailable"))throw e;personal=emptyList()}
         lines=request{c,s->c.voiceLines(s)}.lines
         if(canEdit)policies=request{c,s->c.policies(s)}.policies
+        // The call screen shares the very same account-scoped contact names.
+        // New/renamed clients become visible on the next call immediately.
+        if (account != null) HiroCallContactDirectory.publish(account, directory.clients, personal)
         loaded=true
     }
     suspend fun savePrivate(items:List<HiroPersonalContact>){request{c,s->val previous=c.personalContacts(s,"manual");c.syncPersonalContacts(s,"manual",canonicalPersonalContacts(previous.sourceContacts.filter{old->items.none{it.number==old.number}}+items),previous.revision)}}

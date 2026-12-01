@@ -12,6 +12,13 @@ import android.telecom.DisconnectCause
 import android.telecom.PhoneAccountHandle
 import android.telecom.TelecomManager
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
 
 class ConnectionService : ConnectionService() {
 
@@ -81,8 +88,8 @@ class ConnectionService : ConnectionService() {
         val ua = UserAgent.ofUap(uap)
         if (ua != null) {
             val contactName = Utils.friendlyUri(this, peerUri, ua.account)
-            if (contactName != peerUri)
-                connection.setCallerDisplayName(contactName, TelecomManager.PRESENTATION_ALLOWED)
+            connection.watchCallerName(peerUri, ua.account.countryCode, contactName)
+            HiroCallContactDirectory.refresh()
 
             connection.setRinging()
             if (ua.account.answerMode == Api.ANSWERMODE_AUTO) {
@@ -140,8 +147,8 @@ class ConnectionService : ConnectionService() {
         if (ua != null) {
             val address = request?.address?.toString() ?: ""
             val contactName = Utils.friendlyUri(this, address, ua.account)
-            if (contactName != address)
-                connection.setCallerDisplayName(contactName, TelecomManager.PRESENTATION_ALLOWED)
+            connection.watchCallerName(address, ua.account.countryCode, contactName)
+            HiroCallContactDirectory.refresh()
         }
 
         connection.connectionCapabilities = Connection.CAPABILITY_SUPPORT_HOLD or
@@ -175,12 +182,31 @@ class ConnectionService : ConnectionService() {
         private val terminationGuard = CallTerminationGuard()
         val isDisconnecting: Boolean get() = terminationGuard.isRequested
         private var isDestroyed = false
+        private val contactScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        private var callerNameJob: Job? = null
 
         private fun beginDisconnect(): Boolean = terminationGuard.request()
+
+        /** Refresh Android Telecom's caller display while a call is ringing. */
+        fun watchCallerName(peerUri: String, countryCode: String, fallback: String) {
+            callerNameJob?.cancel()
+            callerNameJob = contactScope.launch {
+                var lastShown = ""
+                HiroCallContactDirectory.names.collect { names ->
+                    if (isDestroyed) return@collect
+                    val resolved = names.find(peerUri, countryCode) ?: fallback
+                    if (resolved.isNotBlank() && resolved != lastShown) {
+                        setCallerDisplayName(resolved, TelecomManager.PRESENTATION_ALLOWED)
+                        lastShown = resolved
+                    }
+                }
+            }
+        }
 
         fun safeDestroy() {
             if (!isDestroyed) {
                 isDestroyed = true
+                contactScope.cancel()
                 destroy()
             }
         }

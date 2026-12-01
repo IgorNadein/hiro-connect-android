@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -49,6 +50,12 @@ class HiroAuthViewModel(application: Application) : AndroidViewModel(application
 
     init {
         personalSync.start()
+        viewModelScope.launch {
+            personalSync.status.collectLatest { status ->
+                if (status.startsWith("Личные контакты синхронизированы"))
+                    HiroCallContactDirectory.refresh()
+            }
+        }
         viewModelScope.launch {
             val saved = withContext(Dispatchers.IO) { store.load() }
             if (saved == null) {
@@ -155,6 +162,7 @@ class HiroAuthViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun signOut() {
+        HiroCallContactDirectory.activate(null)
         SharedCallAudioCache.clear(getApplication())
         val session = (state.value as? HiroAuthState.SignedIn)?.session
         val currentUrl = session?.serverUrl ?: defaultServerUrl()
@@ -311,6 +319,7 @@ class HiroAuthViewModel(application: Application) : AndroidViewModel(application
         if (!sameSession && current !is HiroAuthState.Checking) return
         if (!store.clearIfCurrent(session)) return
         refreshJob?.cancel()
+        HiroCallContactDirectory.activate(null)
         _state.value = HiroAuthState.SignedOut(session.serverUrl, "Сессия отозвана на сервере")
     }
 

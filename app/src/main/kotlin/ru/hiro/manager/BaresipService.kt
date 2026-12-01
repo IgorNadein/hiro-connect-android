@@ -89,6 +89,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -162,6 +163,8 @@ class BaresipService: Service() {
     private val gatewayMessageScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var gatewayMessageSyncJob: Job? = null
     private var telephonyProfileSyncJob: Job? = null
+    private var callerNameSyncJob: Job? = null
+    private val notifiedCallerNames = java.util.concurrent.ConcurrentHashMap<Long, String>()
     private val telephonyProfileSyncSignal = Channel<Unit>(Channel.CONFLATED)
     private val healthIssues = linkedMapOf<String, String>()
     private var gatewaySyncFailures = 0
@@ -197,6 +200,29 @@ class BaresipService: Service() {
         snb = NotificationCompat.Builder(this, LOW_CHANNEL_ID)
         startGatewayMessageSync()
         startTelephonyProfileSync()
+        startCallerNameSync()
+        gatewayMessageScope.launch {
+            HiroCallContactDirectory.names.collect { snapshot ->
+                withContext(Dispatchers.Main) {
+                    val ringing = synchronized(calls) {
+                        calls.filter { it.status.value == "incoming" && !it.terminated.value }
+                    }
+                    val ids = ringing.map { it.callp }.toSet()
+                    notifiedCallerNames.keys.retainAll(ids)
+                    for (call in ringing) {
+                        val name = snapshot.find(call.peerUri, call.ua.account.countryCode)
+                            ?: Utils.friendlyUri(this@BaresipService, call.peerUri, call.ua.account)
+                        if (notifiedCallerNames.containsKey(call.callp) &&
+                            notifiedCallerNames[call.callp] != name) {
+                            // Also restore a local fallback on sign-out so a
+                            // previous manager's private name cannot linger.
+                            // Refresh without replaying the ringtone or INVITE.
+                            handleIncomingCall(call, refreshOnly = true)
+                        }
+                    }
+                }
+            }
+        }
 
         pm = getSystemService(POWER_SERVICE) as PowerManager
 
@@ -1245,6 +1271,7 @@ class BaresipService: Service() {
                     }
 
                     "call outgoing" -> {
+                        HiroCallContactDirectory.refresh()
                         if (call!!.status.value == "transferring") break
                         if (speakerPhoneAuto) speakerPhone = true
                         stopMediaPlayer()
@@ -2243,6 +2270,79 @@ class BaresipService: Service() {
      * This intentionally does not depend on gateway status or SMS synchronization:
      * a disconnected gateway must not prevent a manager from registering with PBX.
      */
+    /**
+     * Caller names must be ready while MainActivity is destroyed or the phone
+     * is locked. The SIP foreground service already owns a secure, encrypted
+     * session reader; it refreshes the account-scoped in-memory name cache.
+     * No additional credentials or contact book are stored on disk.
+     */
+    private fun startCallerNameSync() {
+        if (callerNameSyncJob?.isActive == true) return
+        callerNameSyncJob = gatewayMessageScope.launch {
+            val store = HiroSessionStore(this@BaresipService)
+            val client = HiroServerClient()
+            while (isActive) {
+                try {
+                    val original = store.load()
+                    if (original == null) {
+                        HiroCallContactDirectory.activate(null)
+                    } else {
+                        val account = personalContactAccountKey(original)
+                        HiroCallContactDirectory.activate(account)
+                        var session = original
+                        val shared = try {
+                            client.clients(session).clients
+                        } catch (error: HiroServerException) {
+                            if (error.code != "unauthorized") throw error
+                            session = HiroSessionRefresher.refresh(this@BaresipService, session)
+                            client.clients(session).clients
+                        }
+                        val personal = try {
+                            client.personalContacts(session, personalContactSourceId()).contacts
+                        } catch (error: kotlinx.coroutines.CancellationException) {
+                            throw error
+                        } catch (error: HiroServerException) {
+                            when (error.code) {
+                                "unauthorized" -> {
+                                    session = HiroSessionRefresher.refresh(this@BaresipService, session)
+                                    client.personalContacts(session, personalContactSourceId()).contacts
+                                }
+                                "not_found", "contacts_unavailable" -> emptyList()
+                                else -> {
+                                    // A temporary private-book failure must
+                                    // not erase names already loaded for this
+                                    // same account. Never borrow another user's.
+                                    HiroCallContactDirectory.names.value
+                                        .takeIf { it.accountKey == account }
+                                        ?.personal?.map { HiroPersonalContact(it.key, it.value) }
+                                        ?: emptyList()
+                                }
+                            }
+                        }
+                        val latest = store.load()
+                        if (latest?.sessionId == original.sessionId &&
+                            latest?.let(::personalContactAccountKey) == account) {
+                            HiroCallContactDirectory.publish(account, shared, personal)
+                        }
+                    }
+                } catch (error: kotlinx.coroutines.CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    Log.d(TAG, "Caller contact sync deferred: " + error.message)
+                    // Preserve existing names when the network is offline.
+                    // A different account is always cleared on activation.
+                }
+                withTimeoutOrNull(120_000L) {
+                    HiroCallContactDirectory.refreshRequests.receive()
+                }
+            }
+        }
+    }
+
+    private fun personalContactSourceId(): String =
+        getSharedPreferences("hiro_private_contacts", MODE_PRIVATE)
+            .getString("source_id", "") ?: ""
+
     private fun startTelephonyProfileSync() {
         if (telephonyProfileSyncJob?.isActive == true) return
         telephonyProfileSyncJob = gatewayMessageScope.launch {
@@ -3021,13 +3121,16 @@ class BaresipService: Service() {
     private fun incomingCallTag(callp: Long) = "incoming-call-$callp"
 
     @SuppressLint("FullScreenIntentPolicy")
-    fun handleIncomingCall(call: Call) {
+    fun handleIncomingCall(call: Call, refreshOnly: Boolean = false) {
+        if (refreshOnly && (call.status.value != "incoming" ||
+                call.terminated.value || !notifiedCallerNames.containsKey(call.callp))) return
+        if (!refreshOnly) HiroCallContactDirectory.refresh()
         val ua = call.ua
         val peerUri = call.peerUri
         val callp = call.callp
 
         val callerNumber = Utils.uriUserPart(peerUri)
-        if (call !is Call.ExternalCall && shouldStartRinging(callerNumber)) startRinging()
+        if (!refreshOnly && call !is Call.ExternalCall && shouldStartRinging(callerNumber)) startRinging()
 
         run {
             val piFlags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
@@ -3050,6 +3153,7 @@ class BaresipService: Service() {
             else
                 getString(R.string.is_calling)
             val caller = createPerson(this, peerUri, ua.account)
+            notifiedCallerNames[callp] = caller.name?.toString().orEmpty()
             val nb = NotificationCompat.Builder(this, HIGH_CHANNEL_ID)
             nb.setSmallIcon(R.drawable.ic_notification_call)
                 .setColor(ContextCompat.getColor(this, R.color.colorPrimary))
@@ -3063,7 +3167,7 @@ class BaresipService: Service() {
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setPriority(NotificationCompat.PRIORITY_MAX)
                 .addPerson(caller)
-            if (!Utils.isVisible()) nb.setFullScreenIntent(pi, true)
+            if (!refreshOnly && !Utils.isVisible()) nb.setFullScreenIntent(pi, true)
 
             val answerIntent = Intent(this, MainActivity::class.java)
                 .putExtra("action", "call answer")
@@ -3095,7 +3199,7 @@ class BaresipService: Service() {
             nm.notify(incomingCallTag(callp), CALL_NOTIFICATION_ID, nb.build())
         }
 
-        postServiceEvent(ServiceEvent(
+        if (!refreshOnly) postServiceEvent(ServiceEvent(
             "call incoming",
             arrayListOf(ua.uap, callp),
             System.nanoTime()
@@ -3103,8 +3207,12 @@ class BaresipService: Service() {
     }
 
     private fun createPerson(ctx: Context, peerUri: String, account: Account): Person {
-        val peer = Utils.friendlyUri(ctx, peerUri, account)
+        val serverName = HiroCallContactDirectory.lookup(peerUri, account.countryCode)
+        val peer = serverName ?: Utils.friendlyUri(ctx, peerUri, account)
+        // Do not display another Android contact's avatar next to the name
+        // explicitly chosen in the manager's HI-RO address book.
         val contact = Contact.findContact(peerUri)
+            ?.takeIf { serverName == null || it.name() == serverName }
         val contactColor = contact?.color() ?: "#B0B0B0"
         val initial = if (peer.isNotEmpty()) peer.take(1) else "?"
         val textAvatarBitmap = Utils.createTextAvatar(initial, contactColor)
@@ -3953,6 +4061,7 @@ class BaresipService: Service() {
 
         fun notifyServerSessionChanged() {
             instance?.requestTelephonyProfileSync()
+            HiroCallContactDirectory.refresh()
         }
 
         fun isBlocked(aor: String, uri: String): Boolean {

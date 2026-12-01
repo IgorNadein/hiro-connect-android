@@ -751,10 +751,22 @@ private val lastText = mutableStateOf("")
 private val onLastClicked = mutableStateOf({})
 private val showDialog = mutableStateOf(false)
 
+private fun currentCallNumber(call: Call): String =
+    canonicalCallerNumber(call.peerUri, call.ua.account.countryCode)
+        ?: call.peerUri.removePrefix("sip:").substringBefore('@')
+
+@Composable
+private fun currentCallContactName(ctx: Context, call: Call): String {
+    val callerNames by HiroCallContactDirectory.names.collectAsState()
+    return callerNames.find(call.peerUri, call.ua.account.countryCode)
+        ?: Contact.findContact(call.peerUri)?.name()
+        ?: Utils.friendlyUri(ctx, call.peerUri, call.ua.account)
+}
+
 @Composable
 private fun OutgoingCallCard(ctx: Context, call: Call) {
-    val number=call.peerUri.removePrefix("sip:").substringBefore('@')
-    val name=Contact.findContact(call.peerUri)?.name()?:Utils.friendlyUri(ctx,call.peerUri,call.ua.account)
+    val number=currentCallNumber(call)
+    val name=currentCallContactName(ctx,call)
     Column(Modifier.fillMaxWidth(),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(20.dp)) {
         HiroCallIdentity(name,number,if(call.status.value=="transferring")"Перевод вызова" else "Исходящий вызов")
         Text("Ожидаем ответа…",style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
@@ -768,8 +780,8 @@ private fun OutgoingCallCard(ctx: Context, call: Call) {
 
 @Composable
 private fun IncomingCallCard(ctx: Context, call: Call) {
-    val number=call.peerUri.removePrefix("sip:").substringBefore('@')
-    val name=Contact.findContact(call.peerUri)?.name()?:Utils.friendlyUri(ctx,call.peerUri,call.ua.account)
+    val number=currentCallNumber(call)
+    val name=currentCallContactName(ctx,call)
     Column(Modifier.fillMaxWidth(),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(20.dp)) {
         HiroCallIdentity(name,number,"Входящий вызов")
         Text("Рабочий звонок",style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
@@ -845,8 +857,8 @@ private fun ConnectedCallPanel(ctx: Context, viewModel: ViewModel, call: Call) {
     var advanced by remember(call.callp) { mutableStateOf(false) }
     val microphone by viewModel.micIcon.collectAsState()
     val speaker by viewModel.isSpeakerOn.collectAsState()
-    val number=call.peerUri.removePrefix("sip:").substringBefore('@')
-    val name=Contact.findContact(call.peerUri)?.name()?:Utils.friendlyUri(ctx,call.peerUri,call.ua.account)
+    val number=currentCallNumber(call)
+    val name=currentCallContactName(ctx,call)
     Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(20.dp),horizontalAlignment=Alignment.CenterHorizontally) {
         HiroCallIdentity(name,number,if(call.callOnHold.value)"На удержании" else "Идёт разговор",connected=!call.callOnHold.value)
         CallTimer(call.duration().toLong(),Modifier.padding(bottom=6.dp))
