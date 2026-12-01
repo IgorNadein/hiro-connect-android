@@ -46,6 +46,7 @@ jobs:
           sudo ln -sf "$ANDROID_HOME/cmake/3.22.1/bin/ninja" /usr/bin/ninja
       - name: Build patched baresip libraries
         run: |
+          ./scripts/prepare-native-source-download.sh
           make -C libbaresip-android download-sources
           ./scripts/apply-native-build-patch.sh
           ./scripts/pin-native-dependencies.sh
